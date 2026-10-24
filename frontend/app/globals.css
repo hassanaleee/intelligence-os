@@ -1,0 +1,181 @@
+@import "tailwindcss";
+@config "../tailwind.config.mjs";
+@source "../app/**/*.{js,ts,jsx,tsx,mdx}";
+@source "../components/**/*.{js,ts,jsx,tsx,mdx}";
+@source "../lib/**/*.{js,ts,jsx,tsx,mdx}";
+
+/* ==========================================================================
+   Intelligence OS design tokens
+   Graphite neutrals with a single iris accent. Semantic tones are reserved
+   for status (success / warning / danger / info) and judge types.
+   ========================================================================== */
+@theme {
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Surfaces */
+  --color-canvas: #0a0b0d;
+  --color-surface: #101114;
+  --color-surface-2: #15161a;
+  --color-surface-3: #1b1c21;
+  --color-surface-4: #23242a;
+
+  /* Lines */
+  --color-line: #1f2025;
+  --color-line-strong: #2c2d34;
+
+  /* Text */
+  --color-fg: #ededf0;
+  --color-fg-muted: #a6a7b0;
+  --color-fg-subtle: #74757e;
+  --color-fg-faint: #4d4e56;
+
+  /* Brand accent */
+  --color-accent: #8f8cff;
+  --color-accent-strong: #a9a7ff;
+  --color-accent-fg: #0b0a1f;
+
+  /* Semantic tones */
+  --color-success: #4cc38a;
+  --color-warning: #e2a336;
+  --color-danger: #f0646c;
+  --color-info: #5aa7f0;
+  --color-judge-llm: #d58cf5;
+  --color-judge-det: #5ccbe0;
+
+  --shadow-pop: 0 1px 0 0 rgb(255 255 255 / 0.04) inset, 0 8px 24px -8px rgb(0 0 0 / 0.6);
+  --shadow-overlay: 0 1px 0 0 rgb(255 255 255 / 0.05) inset, 0 24px 64px -12px rgb(0 0 0 / 0.75);
+
+  --animate-fade-in: fade-in 160ms ease-out both;
+  --animate-rise-in: rise-in 220ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-scale-in: scale-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-slide-in-right: slide-in-right 240ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-shimmer: shimmer 1.6s linear infinite;
+
+  @keyframes fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes rise-in {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes scale-in {
+    from { opacity: 0; transform: translateY(4px) scale(0.985); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @keyframes slide-in-right {
+    from { opacity: 0.4; transform: translateX(24px); }
+    to { opacity: 1; transform: translateX(0); }
+  }
+  @keyframes shimmer {
+    from { background-position: -200% 0; }
+    to { background-position: 200% 0; }
+  }
+}
+
+:root {
+  --background: var(--color-canvas);
+  --foreground: var(--color-fg);
+  color-scheme: dark;
+}
+
+html,
+body {
+  background: var(--color-canvas);
+  color: var(--color-fg);
+}
+
+body {
+  font-family: var(--font-sans);
+  font-feature-settings: "ss01", "cv11";
+  text-rendering: optimizeLegibility;
+  overflow-x: hidden;
+}
+
+::selection {
+  background: color-mix(in oklab, var(--color-accent) 32%, transparent);
+  color: var(--color-fg);
+}
+
+/* Keyboard focus: one consistent ring across every control */
+:focus-visible {
+  outline: 2px solid color-mix(in oklab, var(--color-accent) 80%, transparent);
+  outline-offset: 2px;
+}
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: none;
+}
+
+/* Scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-surface-4) transparent;
+}
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--color-surface-4);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--color-line-strong);
+}
+
+/* Native control polish */
+input[type="checkbox"],
+input[type="radio"],
+input[type="range"] {
+  accent-color: var(--color-accent);
+}
+select option {
+  background: var(--color-surface-2);
+  color: var(--color-fg);
+}
+
+/* Tabular figures for metrics and tables */
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Loading shimmer for skeletons */
+.skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--color-surface-2) 0%,
+    var(--color-surface-3) 50%,
+    var(--color-surface-2) 100%
+  );
+  background-size: 200% 100%;
+  animation: var(--animate-shimmer);
+}
+
+/* Subtle dotted backdrop used behind auth and empty states */
+.bg-grid {
+  background-image: radial-gradient(
+    circle at 1px 1px,
+    color-mix(in oklab, var(--color-fg) 7%, transparent) 1px,
+    transparent 0
+  );
+  background-size: 24px 24px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

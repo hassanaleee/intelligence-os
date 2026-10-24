@@ -1,0 +1,107 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+/build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+/lib/
+/lib64/
+!frontend/lib/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+.venv/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Environment variables & secrets (keep .env.example)
+.env
+.env.local
+.env.*.local
+*.env
+**/.env
+**/.env.local
+!**/.env.example
+!*.env.example
+
+# Database & SQLite files
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.sqlite-journal
+*.sql
+*.dump
+*.rdb
+
+# Uploaded documents, private data & PDFs
+uploads/
+**/uploads/*
+!**/uploads/.gitkeep
+*.pdf
+**/*.pdf
+
+# Local AI Models, Weights & Caches
+models/
+**/.cache/
+**/huggingface/
+**/.ollama/
+*.onnx
+*.bin
+*.safetensors
+*.pt
+*.pth
+
+# Node / Frontend
+node_modules/
+**/node_modules/
+.next/
+**/.next/
+out/
+build/
+.vercel/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Logs & Temporary Files
+*.log
+**/*.log
+logs/
+tmp/
+temp/
+
+# IDE & OS clutter
+.idea/
+.vscode/*
+!.vscode/settings.json
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+ehthumbs.db
+
+# Docker volumes
+postgres_data/
+redis_data/
+
+# Testing & Coverage
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
