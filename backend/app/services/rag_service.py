@@ -1,15 +1,18 @@
-import asyncio
 import logging
+import os
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 import unicodedata
-import uuid
-import httpx
-import google.generativeai as genai
 from openai import AsyncOpenAI
 
 from app.core.config import settings
+from app.core.metrics import LLM_GENERATION_DURATION_SECONDS
+from app.core.telemetry import trace_span
+from app.llm.base import BaseLLMProvider, LLMGenerationConfig, LLMMessage
+from app.llm.factory import get_llm_provider
+from app.llm.gemini_provider import GeminiProvider, sanitize_gemini_model_name
+from app.llm.ollama_provider import OllamaProvider
 from app.rag.guardrails import (
     evaluate_grounded_refusal_guardrail,
     filter_sufficient_candidates,
@@ -31,34 +34,17 @@ SYSTEM_INSTRUCTION = (
     "  'I cannot find sufficient evidence in the organization\\'s documents to answer this question.'"
 )
 
-# Configure Gemini globally using settings.GEMINI_API_KEY
-if settings.GEMINI_API_KEY and settings.GEMINI_API_KEY.strip():
-    try:
-        genai.configure(api_key=settings.GEMINI_API_KEY.strip())
-    except Exception as exc:
-        logger.warning(f"Failed to configure Gemini globally on startup: {exc}")
-
 
 class RAGService:
     """
-    RAG Generation Service.
-    Handles context formatting with numbered source tags, strict grounded system prompting,
-    Google Gemini & OpenAI LLM generation, citation extraction and validation,
-    insufficient-evidence refusal guardrails, and structured telemetry pipeline tracing.
+    Provider-agnostic RAG Generation Service.
+    Supports streaming and non-streaming generation across Ollama, vLLM, OpenAI,
+    and Gemini behind BaseLLMProvider, plus deterministic grounded fallback.
     """
 
     @staticmethod
     def sanitize_model_name(model_name: Optional[str]) -> str:
-        """
-        Sanitizes model name by trimming whitespace, stripping any 'models/' prefix,
-        and ensuring clean identifier format.
-        """
-        if not model_name:
-            return "gemini-2.5-flash"
-        cleaned = model_name.strip().strip("'\"")
-        if cleaned.lower().startswith("models/"):
-            cleaned = cleaned[7:]
-        return cleaned or "gemini-2.5-flash"
+        return sanitize_gemini_model_name(model_name)
 
     def __init__(
         self,
@@ -66,19 +52,15 @@ class RAGService:
         model: Optional[str] = None,
         gemini_api_key: Optional[str] = None,
         gemini_model: Optional[str] = None,
+        llm_provider: Optional[BaseLLMProvider] = None,
     ):
         self.api_key = api_key
         self.model = model or settings.LLM_MODEL
         self.gemini_api_key = gemini_api_key or settings.GEMINI_API_KEY
         self.gemini_model = self.sanitize_model_name(gemini_model or settings.GEMINI_MODEL)
+        self._explicit_provider = llm_provider
         self._client: Optional[AsyncOpenAI] = None
         self._cached_key: Optional[str] = None
-
-        if self.gemini_api_key and self.gemini_api_key.strip():
-            try:
-                genai.configure(api_key=self.gemini_api_key.strip())
-            except Exception as exc:
-                logger.warning(f"Failed to configure Gemini client in RAGService: {exc}")
 
     @property
     def client(self) -> Optional[AsyncOpenAI]:
@@ -95,20 +77,38 @@ class RAGService:
             self._client = None
         return self._client
 
+    def _active_provider_name(self) -> str:
+        if self._explicit_provider is not None:
+            return self._explicit_provider.provider_name
+        return os.environ.get("LLM_PROVIDER", settings.LLM_PROVIDER).lower()
+
+    def _get_provider(self) -> Optional[BaseLLMProvider]:
+        if self._explicit_provider is not None:
+            return self._explicit_provider
+        provider_name = self._active_provider_name()
+        if provider_name == "mock":
+            return None
+        if provider_name == "gemini":
+            key = self.gemini_api_key or settings.GEMINI_API_KEY
+            if not key or not key.strip():
+                return None
+            return GeminiProvider(api_key=key, default_model=self.gemini_model)
+        if provider_name == "openai":
+            key = self.api_key or settings.OPENAI_API_KEY
+            if not key or not key.strip():
+                return None
+            return get_llm_provider("openai", model=self.model, api_key=key)
+        return get_llm_provider(provider_name=provider_name, model=self.model)
+
     def format_context_block(
         self,
         candidates: List[SearchResultItem],
         max_tokens: int = settings.MAX_CONTEXT_TOKENS,
     ) -> Tuple[str, Dict[int, SearchResultItem]]:
-        """
-        Assembles context block strictly formatted with numbered source tags:
-        [Source 1] (Document: {title}, Page: {page}, Section: {heading})
-        {content}
-        """
+        """Assembles context block strictly formatted with numbered source tags."""
         context_blocks = []
         source_map: Dict[int, SearchResultItem] = {}
 
-        # Approximate token count (1 token ~= 4 chars)
         max_chars = max_tokens * 4
         current_chars = 0
 
@@ -130,28 +130,22 @@ class RAGService:
             source_map[i] = item
             current_chars += len(block) + 2
 
-        context_str = "\n\n".join(context_blocks)
-        return context_str, source_map
+        return "\n\n".join(context_blocks), source_map
 
     def validate_and_extract_citations(
         self,
         answer: str,
         source_map: Dict[int, SearchResultItem],
     ) -> Tuple[List[Dict[str, Any]], List[int]]:
-        """
-        Extracts all [Source X] citations from the generated answer,
-        maps each to exact chunk metadata, and flags any unmapped citation numbers.
-        """
+        """Extracts [Source X] citations and maps each to chunk metadata."""
         mapped_citations: List[Dict[str, Any]] = []
         unmapped_indices: List[int] = []
         seen_indices = set()
 
         for match in CITATION_REGEX.finditer(answer):
             inner = match.group(1)
-            # Split by commas or semicolons to handle multi-source tags (e.g., [Sources 1, 2])
             for part in re.split(r"[,;]", inner):
                 part = part.strip()
-                # Skip explicit page indicators inside citation tags if any
                 if re.search(r"\bpage\b", part, re.IGNORECASE):
                     continue
                 nums = re.findall(r"\b\d+\b", part)
@@ -163,21 +157,22 @@ class RAGService:
 
                     if idx in source_map:
                         chunk = source_map[idx]
-                        citation_record = {
-                            "source_index": idx,
-                            "source_tag": f"[Source {idx}]",
-                            "chunk_id": str(chunk.chunk_id),
-                            "document_id": str(chunk.document_id),
-                            "document_title": chunk.document_title,
-                            "page_number": chunk.page_number,
-                            "section_heading": chunk.section_heading,
-                            "content_snippet": chunk.content[:200] if chunk.content else "",
-                        }
-                        mapped_citations.append(citation_record)
+                        mapped_citations.append(
+                            {
+                                "source_index": idx,
+                                "source_tag": f"[Source {idx}]",
+                                "chunk_id": str(chunk.chunk_id),
+                                "document_id": str(chunk.document_id),
+                                "document_title": chunk.document_title,
+                                "page_number": chunk.page_number,
+                                "section_heading": chunk.section_heading,
+                                "content_snippet": chunk.content[:200] if chunk.content else "",
+                            }
+                        )
                     else:
                         unmapped_indices.append(idx)
                         logger.warning(
-                            f"Answer hallucinated citation [Source {idx}] which was not provided in context."
+                            f"Answer hallucinated citation [Source {idx}] not in context."
                         )
 
         return mapped_citations, unmapped_indices
@@ -187,15 +182,7 @@ class RAGService:
         query: str,
         source_map: Dict[int, SearchResultItem],
     ) -> Tuple[str, bool]:
-        """
-        Deterministic factual answer generator with structured pair extraction.
-        Parses candidate chunks line-by-line:
-          a. Delimiter pairs: split on ':' or '|' into (key, val).
-          b. Same-line table pairs: regex match Key Value.
-          c. Multi-line card pairs: line i is concise label (<= 6 words), line i+1 is value (<= 10 words).
-        Scores pairs against query tokens (stems, consecutive bigrams, numeric/personnel bonuses).
-        Falls back to sentence-level factual matcher or refusal phrase if ungrounded.
-        """
+        """Deterministic factual answer generator with structured pair extraction."""
         query_lower = query.lower()
         stopwords = {
             "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
@@ -213,7 +200,6 @@ class RAGService:
         if not query_words:
             return settings.INSUFFICIENT_EVIDENCE_PHRASE, True
 
-        # Extract entity if specified in query (e.g., 'of Lonetex' or 'Lonetex\'s')
         entity: Optional[str] = None
         m_entity = re.search(r"\bof\s+([A-Za-z0-9_\s]+?)(?:\?|$|\.|\,)", query, re.IGNORECASE)
         if m_entity:
@@ -228,29 +214,20 @@ class RAGService:
         entity_words = set(re.findall(r"\w+", entity.lower())) if entity else set()
         attr_words = [w for w in query_words if w not in entity_words]
 
-        # 1. Structured Pair Extraction
         pair_candidates: List[Tuple[str, str, int, str]] = []
-
         for idx, item in source_map.items():
             lines = [
                 unicodedata.normalize("NFKD", line.strip())
                 for line in item.content.splitlines()
                 if line.strip()
             ]
-
-            for i in range(len(lines)):
-                line = lines[i]
-
-                # a. Delimiter pairs: split on ':' or '|' into (key, val)
-                for delim in [":", "|"]:
+            for i, line in enumerate(lines):
+                for delim in (":", "|"):
                     if delim in line:
-                        parts = line.split(delim, 1)
-                        k, v = parts[0].strip(), parts[1].strip()
+                        k, v = [p.strip() for p in line.split(delim, 1)]
                         if k and v:
                             pair_candidates.append((k, v, idx, "delim"))
 
-                # b. Same-line table pairs: regex match Key Value & Management Roles
-                # e.g., 'Production & Floor Supervisor Shahzad' or 'Chief Executive Officer (CEO) Shahid Mahid'
                 m_role = re.match(
                     r"^(.*(?:Supervisor|Manager|Officer|Chairman|CEO|President|Director|Lead|Head|Workforce|Scale|Hours|Cycle))\s+(.*)$",
                     line,
@@ -270,15 +247,12 @@ class RAGService:
                     if k and v and len(k.split()) >= 2:
                         pair_candidates.append((k, v, idx, "same_line"))
 
-                # c. Multi-line card pairs: when line i is concise label/header (<= 6 words)
-                # and line i+1 contains the value (<= 10 words, numbers, or designations)
                 if i + 1 < len(lines):
                     next_line = lines[i + 1]
                     if len(line.split()) <= 6 and not line.startswith("#") and not line.startswith("---"):
                         if len(next_line.split()) <= 10 and not next_line.startswith("#"):
                             pair_candidates.append((line, next_line, idx, "multiline"))
 
-        # Score extracted pairs against query tokens (matching stems, consecutive bigrams, concrete numeric/personnel bonuses)
         scored_pairs: List[Tuple[float, str, str, int, str]] = []
         for k, v, idx, ctype in pair_candidates:
             k_lower = k.lower()
@@ -300,15 +274,12 @@ class RAGService:
                 continue
 
             score = matches * 3.0
-
-            # Consecutive bigrams match
             if len(query_words) >= 2:
                 for j in range(len(query_words) - 1):
                     pair = f"{query_words[j]} {query_words[j+1]}"
                     if pair in k_lower or pair in combined:
                         score += 3.0
 
-            # Concrete numeric / personnel bonuses
             is_name = bool(re.match(r"^[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*$", v))
             if (
                 re.search(r"\d+", v)
@@ -320,10 +291,8 @@ class RAGService:
             scored_pairs.append((score, k, v, idx, ctype))
 
         scored_pairs.sort(key=lambda x: x[0], reverse=True)
-
         if scored_pairs:
-            best_pair = scored_pairs[0]
-            k, v, source_idx = best_pair[1], best_pair[2], best_pair[3]
+            _, k, v, source_idx, _ = scored_pairs[0]
             clean_key = re.sub(r"^[#*\-\s]+", "", k).strip().lower()
             clean_val = re.sub(r"^[#*\-\s]+", "", v).strip().rstrip(".,; ")
             val_parts = clean_val.split()
@@ -339,25 +308,19 @@ class RAGService:
                 clean_val_formatted = clean_val
 
             if entity and entity.lower() not in clean_key:
-                sentence = f"The {clean_key} of {entity} is {clean_val_formatted} [Source {source_idx}]."
-            else:
-                sentence = f"The {clean_key} is {clean_val_formatted} [Source {source_idx}]."
-            return sentence, False
+                return f"The {clean_key} of {entity} is {clean_val_formatted} [Source {source_idx}].", False
+            return f"The {clean_key} is {clean_val_formatted} [Source {source_idx}].", False
 
-        # 2. Sentence-level factual matcher fallback
         candidate_matches: List[Tuple[float, int, str]] = []
-
         for idx, item in source_map.items():
             clean_content = re.sub(r"^#+[^\n]*\n*", "", item.content, flags=re.MULTILINE).strip()
             raw_sentences = re.split(r"(?<=[.!?])\s+|\n+", clean_content)
-
             for sentence in raw_sentences:
                 sent_clean = sentence.strip()
                 if not sent_clean or len(sent_clean) < 10 or len(sent_clean) > 350:
                     continue
                 if sent_clean.startswith("#") or sent_clean.startswith("---"):
                     continue
-
                 sent_lower = sent_clean.lower()
 
                 matched_query_words = 0
@@ -374,7 +337,6 @@ class RAGService:
                             subphrase_bonus += 2
 
                 score = matched_query_words * 2.0 + subphrase_bonus
-
                 min_required = min(2, len(query_words))
                 if matched_query_words >= min_required and score >= 2.0:
                     candidate_matches.append((score, idx, sent_clean))
@@ -383,17 +345,15 @@ class RAGService:
             return settings.INSUFFICIENT_EVIDENCE_PHRASE, True
 
         candidate_matches.sort(key=lambda x: x[0], reverse=True)
-        best_score, best_idx, best_sentence = candidate_matches[0]
+        _, best_idx, best_sentence = candidate_matches[0]
         cleaned_sent = best_sentence.rstrip(".!? ")
-        concise_answer = f"{cleaned_sent} [Source {best_idx}]."
-        return concise_answer, False
+        return f"{cleaned_sent} [Source {best_idx}].", False
 
     def _generate_grounded_mock_answer(
         self,
         query: str,
         source_map: Dict[int, SearchResultItem],
     ) -> Tuple[str, bool]:
-        """Compatibility wrapper forwarding to _generate_fallback_answer."""
         return self._generate_fallback_answer(query, source_map)
 
     async def _generate_ollama_content(
@@ -401,120 +361,105 @@ class RAGService:
         system_instruction: str,
         prompt: str,
     ) -> str:
-        """
-        Generates answer via local Ollama API (http://localhost:11434/api/chat).
-        Strictly local, free, non-destructive, and offline capable.
-        """
-        base_url = getattr(settings, "OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
-        model = self.model or getattr(settings, "LLM_MODEL", "llama3.2:1b")
-        url = f"{base_url}/api/chat"
-
-        payload = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": system_instruction},
-                {"role": "user", "content": prompt},
+        provider = OllamaProvider(default_model=self.model)
+        resp = await provider.generate(
+            [
+                LLMMessage(role="system", content=system_instruction),
+                LLMMessage(role="user", content=prompt),
             ],
-            "stream": False,
-            "options": {
-                "temperature": 0.0,
-                "num_predict": 90,
-                "stop": ["\n\n\n", "Question:", "User:"],
-            },
-        }
-
-        try:
-            async with httpx.AsyncClient(timeout=180.0) as client:
-                res = await client.post(url, json=payload)
-                if res.status_code == 200:
-                    data = res.json()
-                    msg = data.get("message", {}).get("content", "")
-                    return msg.strip()
-                else:
-                    raise RuntimeError(f"Ollama returned HTTP {res.status_code}: {res.text}")
-        except httpx.ConnectError as exc:
-            raise RuntimeError(
-                f"Cannot connect to Ollama at {base_url}. Ensure Ollama daemon is running (`ollama serve`). Error: {exc}"
-            ) from exc
-        except Exception as exc:
-            raise RuntimeError(f"Ollama generation failed: {exc}") from exc
+            config=LLMGenerationConfig(
+                model=self.model,
+                temperature=0.0,
+                max_tokens=90,
+            ),
+        )
+        return resp.content
 
     async def _generate_gemini_content(
         self,
         system_instruction: str,
         prompt: str,
     ) -> str:
-        """
-        Generates answer using genai.GenerativeModel(settings.GEMINI_MODEL) with enforced system instructions.
-        Executes via asyncio.to_thread for fast non-blocking execution across environments.
-        Supports automatic fallback if a model is deprecated (404) or quota is exhausted (429).
-        """
-        gemini_key = self.gemini_api_key or settings.GEMINI_API_KEY
-        if gemini_key and gemini_key.strip():
-            try:
-                genai.configure(api_key=gemini_key.strip())
-            except Exception as exc:
-                logger.warning(f"Failed to re-configure Gemini: {exc}")
+        provider = GeminiProvider(
+            api_key=self.gemini_api_key or settings.GEMINI_API_KEY,
+            default_model=self.gemini_model,
+        )
+        resp = await provider.generate(
+            [
+                LLMMessage(role="system", content=system_instruction),
+                LLMMessage(role="user", content=prompt),
+            ],
+        )
+        return resp.content
 
-        primary_model = self.sanitize_model_name(self.gemini_model or settings.GEMINI_MODEL)
-        models_to_try = [primary_model]
-        candidate_fallbacks = [
-            "gemini-2.5-flash",
-            "gemini-3.5-flash",
-            "gemini-3.7-flash",
-            "gemini-3.6-flash",
-            "gemini-flash-lite-latest",
-            "gemini-3.8-flash",
-            "gemini-flash-latest",
-        ]
-        for fallback in candidate_fallbacks:
-            clean_fb = self.sanitize_model_name(fallback)
-            if clean_fb not in models_to_try:
-                models_to_try.append(clean_fb)
+    def _build_trace_data(
+        self,
+        original_query: str,
+        rewritten_query: str,
+        candidates: List[SearchResultItem],
+        candidate_count: int,
+        source_map: Dict[int, SearchResultItem],
+        retrieval_latency_ms: float,
+        rerank_latency_ms: float,
+        gen_latency_ms: float,
+        is_refusal: bool,
+        provider_name: str,
+        model_name: str,
+    ) -> Dict[str, Any]:
+        total_latency_ms = retrieval_latency_ms + rerank_latency_ms + gen_latency_ms
+        return {
+            "original_query": original_query,
+            "rewritten_query": rewritten_query,
+            "retrieval_candidate_count": candidate_count,
+            "reranked_scores": [
+                {
+                    "chunk_id": str(c.chunk_id),
+                    "document_id": str(c.document_id),
+                    "document_title": c.document_title,
+                    "score": c.score,
+                    "rerank_score": c.rerank_score,
+                }
+                for c in candidates
+            ],
+            "selected_sources": [
+                {
+                    "source_index": idx,
+                    "chunk_id": str(c.chunk_id),
+                    "document_id": str(c.document_id),
+                    "document_title": c.document_title,
+                    "page_number": c.page_number,
+                    "section_heading": c.section_heading,
+                }
+                for idx, c in source_map.items()
+            ],
+            "latency_ms": {
+                "retrieval": round(retrieval_latency_ms, 2),
+                "rerank": round(rerank_latency_ms, 2),
+                "generation": round(gen_latency_ms, 2),
+                "total": round(total_latency_ms, 2),
+            },
+            "generation_latency_ms": round(gen_latency_ms, 2),
+            "is_refusal": is_refusal,
+            "llm_provider": provider_name,
+            "llm_model": model_name,
+        }
 
-        last_exc = None
-        for m_name in models_to_try:
-            try:
-                gemini_model = genai.GenerativeModel(
-                    m_name,
-                    system_instruction=system_instruction,
-                )
-                response = await asyncio.to_thread(
-                    gemini_model.generate_content,
-                    prompt,
-                )
-                if response and response.text:
-                    return response.text.strip()
-            except Exception as exc:
-                last_exc = exc
-                err_str = str(exc).lower()
-                if (
-                    "404" in err_str
-                    or "not found" in err_str
-                    or "no longer available" in err_str
-                    or "deprecated" in err_str
-                    or "429" in err_str
-                    or "quota exceeded" in err_str
-                    or "resource_exhausted" in err_str
-                    or "resourceexhausted" in err_str
-                    or "rate limit" in err_str
-                    or "unavailable" in err_str
-                    or "503" in err_str
-                ):
-                    logger.info(
-                        f"Gemini model '{m_name}' unavailable ({exc}), attempting next fallback model..."
-                    )
-                    continue
-                else:
-                    logger.warning(
-                        f"Gemini model '{m_name}' encountered error ({exc}), attempting next fallback model..."
-                    )
-                    continue
-
-        if last_exc:
-            logger.warning(f"All Gemini models exhausted or failed: {last_exc}")
-            raise last_exc
-        return ""
+    def _finalize_answer_and_citations(
+        self,
+        raw_answer: str,
+        source_map: Dict[int, SearchResultItem],
+    ) -> Tuple[str, List[Dict[str, Any]], bool]:
+        answer, is_refusal = evaluate_grounded_refusal_guardrail(
+            raw_answer, is_sufficient=True
+        )
+        citations: List[Dict[str, Any]] = []
+        if not is_refusal:
+            citations, _ = self.validate_and_extract_citations(answer, source_map)
+            if not citations and source_map:
+                primary_idx = next(iter(source_map.keys()))
+                answer = f"{answer.rstrip('. ')} [Source {primary_idx}]."
+                citations, _ = self.validate_and_extract_citations(answer, source_map)
+        return answer, citations, is_refusal
 
     async def generate_rag_response(
         self,
@@ -524,13 +469,128 @@ class RAGService:
         retrieval_candidate_count: Optional[int] = None,
         retrieval_latency_ms: float = 0.0,
         rerank_latency_ms: float = 0.0,
+        model_override: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Executes the end-to-end grounded RAG synthesis pipeline."""
+        t_gen_start = time.perf_counter()
+        candidate_count = (
+            retrieval_candidate_count
+            if retrieval_candidate_count is not None
+            else len(candidates)
+        )
+        provider_name = self._active_provider_name()
+        active_model = model_override or self.model
+
+        threshold = getattr(settings, "GUARDRAIL_SCORE_THRESHOLD", 0.45)
+        if not candidates or not is_context_sufficient(candidates, threshold=threshold):
+            gen_latency_ms = (time.perf_counter() - t_gen_start) * 1000.0
+            trace_data = self._build_trace_data(
+                original_query=original_query,
+                rewritten_query=rewritten_query,
+                candidates=candidates,
+                candidate_count=candidate_count,
+                source_map={},
+                retrieval_latency_ms=retrieval_latency_ms,
+                rerank_latency_ms=rerank_latency_ms,
+                gen_latency_ms=gen_latency_ms,
+                is_refusal=True,
+                provider_name=provider_name,
+                model_name=active_model,
+            )
+            return {
+                "answer": settings.INSUFFICIENT_EVIDENCE_PHRASE,
+                "citations": [],
+                "trace_data": trace_data,
+            }
+
+        filtered_candidates = filter_sufficient_candidates(
+            candidates,
+            threshold=threshold,
+            min_candidates=3,
+            max_candidates=5,
+        )
+        context_str, source_map = self.format_context_block(filtered_candidates)
+
+        answer = ""
+        provider = self._get_provider()
+
+        with trace_span("rag.generate", {"provider": provider_name, "model": active_model}):
+            if provider is not None:
+                user_prompt = (
+                    f"Context:\n{context_str}\n\n"
+                    f"Question: {rewritten_query}\n\n"
+                    "Concise Answer:"
+                )
+                messages = [
+                    LLMMessage(role="system", content=SYSTEM_INSTRUCTION),
+                    LLMMessage(role="user", content=user_prompt),
+                ]
+                cfg = LLMGenerationConfig(
+                    model=active_model if provider_name != "gemini" else self.gemini_model,
+                    temperature=settings.LLM_TEMPERATURE,
+                    max_tokens=90 if provider_name in ("ollama", "local") else settings.LLM_MAX_TOKENS,
+                    timeout_seconds=settings.LLM_TIMEOUT_SECONDS,
+                )
+                try:
+                    resp = await provider.generate(messages, config=cfg)
+                    answer = resp.content.strip()
+                    active_model = resp.model
+                    LLM_GENERATION_DURATION_SECONDS.labels(
+                        provider=provider.provider_name, model=active_model, status="success"
+                    ).observe((time.perf_counter() - t_gen_start))
+                except Exception as exc:
+                    LLM_GENERATION_DURATION_SECONDS.labels(
+                        provider=provider.provider_name, model=active_model, status="error"
+                    ).observe((time.perf_counter() - t_gen_start))
+                    if provider_name in ("ollama", "local", "vllm"):
+                        logger.error(f"LLM generation failed for {provider_name}: {exc}")
+                        raise RuntimeError(f"Local {provider_name} LLM generation failed: {exc}") from exc
+                    logger.warning(f"{provider_name} generation failed ({exc}); using deterministic fallback.")
+                    answer = ""
+
+            if not answer:
+                answer, _ = self._generate_fallback_answer(
+                    query=rewritten_query,
+                    source_map=source_map,
+                )
+
+        final_answer, citations, is_refusal = self._finalize_answer_and_citations(
+            answer, source_map
+        )
+        gen_latency_ms = (time.perf_counter() - t_gen_start) * 1000.0
+        trace_data = self._build_trace_data(
+            original_query=original_query,
+            rewritten_query=rewritten_query,
+            candidates=candidates,
+            candidate_count=candidate_count,
+            source_map=source_map,
+            retrieval_latency_ms=retrieval_latency_ms,
+            rerank_latency_ms=rerank_latency_ms,
+            gen_latency_ms=gen_latency_ms,
+            is_refusal=is_refusal,
+            provider_name=provider_name,
+            model_name=active_model,
+        )
+
+        return {
+            "answer": final_answer,
+            "citations": citations,
+            "trace_data": trace_data,
+        }
+
+    async def stream_rag_response(
+        self,
+        original_query: str,
+        rewritten_query: str,
+        candidates: List[SearchResultItem],
+        retrieval_candidate_count: Optional[int] = None,
+        retrieval_latency_ms: float = 0.0,
+        rerank_latency_ms: float = 0.0,
+        model_override: Optional[str] = None,
+    ) -> AsyncIterator[Dict[str, Any]]:
         """
-        Executes the end-to-end RAG synthesis pipeline:
-        1. Context assembly with numbered source tags
-        2. Prompting with strict grounding and refusal guardrails via Google Gemini
-        3. Citation extraction and validation
-        4. Structured pipeline trace telemetry generation with latency metrics
+        Streams incremental tokens from the configured LLM provider and emits a
+        final payload containing verified citations and telemetry trace_data.
         """
         t_gen_start = time.perf_counter()
         candidate_count = (
@@ -538,202 +598,96 @@ class RAGService:
             if retrieval_candidate_count is not None
             else len(candidates)
         )
+        provider_name = self._active_provider_name()
+        active_model = model_override or self.model
 
-        # Check context sufficiency against calibrated threshold (0.45)
-        # Reduced from 0.75 -> 0.45 to prevent false refusal on valid queries with moderate similarity
         threshold = getattr(settings, "GUARDRAIL_SCORE_THRESHOLD", 0.45)
         if not candidates or not is_context_sufficient(candidates, threshold=threshold):
-            gen_latency_ms = (time.perf_counter() - t_gen_start) * 1000
-            total_latency_ms = (
-                retrieval_latency_ms + rerank_latency_ms + gen_latency_ms
-            )
-
-            trace_data = {
-                "original_query": original_query,
-                "rewritten_query": rewritten_query,
-                "retrieval_candidate_count": candidate_count,
-                "reranked_scores": [
-                    {
-                        "chunk_id": str(c.chunk_id),
-                        "document_id": str(c.document_id),
-                        "document_title": c.document_title,
-                        "score": c.score,
-                        "rerank_score": c.rerank_score,
-                    }
-                    for c in candidates
-                ],
-                "selected_sources": [],
-                "latency_ms": {
-                    "retrieval": round(retrieval_latency_ms, 2),
-                    "rerank": round(rerank_latency_ms, 2),
-                    "generation": round(gen_latency_ms, 2),
-                    "total": round(total_latency_ms, 2),
-                },
-                "generation_latency_ms": round(gen_latency_ms, 2),
-                "is_refusal": True,
-            }
-            return {
+            gen_latency_ms = (time.perf_counter() - t_gen_start) * 1000.0
+            yield {"type": "token", "delta": settings.INSUFFICIENT_EVIDENCE_PHRASE}
+            yield {
+                "type": "final",
                 "answer": settings.INSUFFICIENT_EVIDENCE_PHRASE,
                 "citations": [],
-                "trace_data": trace_data,
+                "trace_data": self._build_trace_data(
+                    original_query=original_query,
+                    rewritten_query=rewritten_query,
+                    candidates=candidates,
+                    candidate_count=candidate_count,
+                    source_map={},
+                    retrieval_latency_ms=retrieval_latency_ms,
+                    rerank_latency_ms=rerank_latency_ms,
+                    gen_latency_ms=gen_latency_ms,
+                    is_refusal=True,
+                    provider_name=provider_name,
+                    model_name=active_model,
+                ),
             }
+            return
 
-        # Filter candidates ensuring moderate candidates (>= 0.45) are preserved and top 3-5 candidates passed
         filtered_candidates = filter_sufficient_candidates(
             candidates,
             threshold=threshold,
             min_candidates=3,
             max_candidates=5,
         )
-
-        # 1. Format Context Block
         context_str, source_map = self.format_context_block(filtered_candidates)
+        provider = self._get_provider()
 
-        answer: str = ""
-        is_refusal: bool = False
-
-        # 2. Generate answer with configured LLM Provider (Ollama / Gemini / OpenAI / Fallback)
-        provider = getattr(settings, "LLM_PROVIDER", "ollama").lower()
-        gemini_key = self.gemini_api_key or settings.GEMINI_API_KEY
-
-        if provider in ("ollama", "local"):
-            try:
-                user_prompt = (
-                    f"Context:\n{context_str}\n\n"
-                    f"Question: {rewritten_query}\n\n"
-                    "Concise Answer:"
-                )
-                raw_answer = await self._generate_ollama_content(
-                    system_instruction=SYSTEM_INSTRUCTION,
-                    prompt=user_prompt,
-                )
-                if raw_answer:
-                    answer = raw_answer.strip()
-            except Exception as exc:
-                logger.error(f"Local Ollama RAG generation failed: {exc}")
-                raise RuntimeError(f"Local Ollama LLM generation failed: {exc}") from exc
-        elif provider == "gemini" and gemini_key and gemini_key.strip():
-            try:
-                user_prompt = (
-                    f"Context:\n{context_str}\n\n"
-                    f"Question: {rewritten_query}\n\n"
-                    "Concise Answer:"
-                )
-                raw_answer = await self._generate_gemini_content(
-                    system_instruction=SYSTEM_INSTRUCTION,
-                    prompt=user_prompt,
-                )
-                if raw_answer:
-                    answer = raw_answer.strip()
-            except Exception as exc:
-                logger.warning(
-                    f"Gemini RAG generation failed: {exc}. Falling back to deterministic generator."
-                )
-                answer = ""
-        elif provider == "openai" or (not answer and self.client):
-            openai_client = self.client
-            if openai_client:
-                try:
-                    user_prompt = (
-                        f"Context:\n{context_str}\n\n"
-                        f"Question: {rewritten_query}\n\n"
-                        "Concise Answer:"
-                    )
-
-                    response = await openai_client.chat.completions.create(
-                        model=self.model,
-                        messages=[
-                            {"role": "system", "content": SYSTEM_INSTRUCTION},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        temperature=0.0,
-                        max_tokens=200,
-                    )
-                    raw_answer = response.choices[0].message.content
-                    if raw_answer:
-                        answer = raw_answer.strip()
-                except Exception as exc:
-                    logger.warning(
-                        f"OpenAI RAG generation failed: {exc}. Falling back to deterministic generator."
-                    )
-                    answer = ""
-
-        # Fallback to deterministic grounded generator if no answer produced
-        if not answer:
-            answer, is_refusal = self._generate_fallback_answer(
-                query=rewritten_query,
-                source_map=source_map,
+        chunks: List[str] = []
+        if provider is not None and settings.LLM_STREAMING_ENABLED:
+            user_prompt = (
+                f"Context:\n{context_str}\n\n"
+                f"Question: {rewritten_query}\n\n"
+                "Concise Answer:"
             )
-
-        # Evaluate refusal guardrail using calibrated refusal criteria
-        answer, is_refusal = evaluate_grounded_refusal_guardrail(
-            answer,
-            is_sufficient=True,
-        )
-
-        # 3. Citation Extraction & Validation
-        citations: List[Dict[str, Any]] = []
-        if not is_refusal:
-            citations, unmapped = self.validate_and_extract_citations(
-                answer, source_map
+            messages = [
+                LLMMessage(role="system", content=SYSTEM_INSTRUCTION),
+                LLMMessage(role="user", content=user_prompt),
+            ]
+            cfg = LLMGenerationConfig(
+                model=active_model if provider_name != "gemini" else self.gemini_model,
+                temperature=settings.LLM_TEMPERATURE,
+                max_tokens=90 if provider_name in ("ollama", "local") else settings.LLM_MAX_TOKENS,
+                timeout_seconds=settings.LLM_TIMEOUT_SECONDS,
             )
-            # If model produced a grounded answer without citing source tags, map to primary candidate
-            if not citations and source_map:
-                primary_idx = next(iter(source_map.keys()))
-                answer = f"{answer.rstrip('. ')} [Source {primary_idx}]."
-                citations, unmapped = self.validate_and_extract_citations(
-                    answer, source_map
-                )
+            try:
+                async for chunk in provider.stream(messages, config=cfg):
+                    if chunk.delta:
+                        chunks.append(chunk.delta)
+                        yield {"type": "token", "delta": chunk.delta}
+            except Exception as exc:
+                if provider_name in ("ollama", "local", "vllm"):
+                    raise RuntimeError(f"Local {provider_name} streaming failed: {exc}") from exc
+                logger.warning(f"Streaming failed ({exc}); using fallback.")
+                chunks = []
 
-        gen_latency_ms = (time.perf_counter() - t_gen_start) * 1000
-        total_latency_ms = (
-            retrieval_latency_ms + rerank_latency_ms + gen_latency_ms
+        raw_answer = "".join(chunks).strip()
+        if not raw_answer:
+            raw_answer, _ = self._generate_fallback_answer(rewritten_query, source_map)
+            yield {"type": "token", "delta": raw_answer}
+
+        final_answer, citations, is_refusal = self._finalize_answer_and_citations(
+            raw_answer, source_map
         )
-
-        # 4. Pipeline Tracing Telemetry
-        reranked_scores = [
-            {
-                "chunk_id": str(c.chunk_id),
-                "document_id": str(c.document_id),
-                "document_title": c.document_title,
-                "score": c.score,
-                "rerank_score": c.rerank_score,
-            }
-            for c in candidates
-        ]
-
-        selected_sources = [
-            {
-                "source_index": idx,
-                "chunk_id": str(c.chunk_id),
-                "document_id": str(c.document_id),
-                "document_title": c.document_title,
-                "page_number": c.page_number,
-                "section_heading": c.section_heading,
-            }
-            for idx, c in source_map.items()
-        ]
-
-        trace_data = {
-            "original_query": original_query,
-            "rewritten_query": rewritten_query,
-            "retrieval_candidate_count": candidate_count,
-            "reranked_scores": reranked_scores,
-            "selected_sources": selected_sources,
-            "latency_ms": {
-                "retrieval": round(retrieval_latency_ms, 2),
-                "rerank": round(rerank_latency_ms, 2),
-                "generation": round(gen_latency_ms, 2),
-                "total": round(total_latency_ms, 2),
-            },
-            "generation_latency_ms": round(gen_latency_ms, 2),
-            "is_refusal": is_refusal,
-        }
-
-        return {
-            "answer": answer,
+        gen_latency_ms = (time.perf_counter() - t_gen_start) * 1000.0
+        yield {
+            "type": "final",
+            "answer": final_answer,
             "citations": citations,
-            "trace_data": trace_data,
+            "trace_data": self._build_trace_data(
+                original_query=original_query,
+                rewritten_query=rewritten_query,
+                candidates=candidates,
+                candidate_count=candidate_count,
+                source_map=source_map,
+                retrieval_latency_ms=retrieval_latency_ms,
+                rerank_latency_ms=rerank_latency_ms,
+                gen_latency_ms=gen_latency_ms,
+                is_refusal=is_refusal,
+                provider_name=provider_name,
+                model_name=active_model,
+            ),
         }
 
 

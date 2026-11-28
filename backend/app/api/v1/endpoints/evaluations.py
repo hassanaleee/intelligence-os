@@ -34,10 +34,8 @@ from app.schemas.evaluation import (
     TestCaseDetail,
     TestCaseUpdate,
 )
-from app.services.evaluation_service import (
-    evaluation_service,
-    process_evaluation_run_background,
-)
+from app.services.evaluation_service import evaluation_service
+from app.workers.queue import enqueue_eval_job
 
 logger = logging.getLogger(__name__)
 
@@ -89,8 +87,7 @@ async def create_evaluation_run(
             payload=payload,
         )
 
-        background_tasks.add_task(
-            process_evaluation_run_background,
+        await enqueue_eval_job(
             run_id=pending_run.id,
             org_id=current_admin.org_id,
             dataset_name=pending_run.dataset_name,
@@ -98,6 +95,7 @@ async def create_evaluation_run(
             limit=payload.limit,
             offline=payload.offline,
             dataset_id=payload.dataset_id,
+            background_tasks=background_tasks,
         )
 
         return pending_run

@@ -2,11 +2,15 @@ import asyncio
 import hashlib
 import logging
 import math
+import os
 import re
+import time
 from typing import List, Optional
 from openai import AsyncOpenAI
 
 from app.core.config import settings
+from app.core.metrics import EMBEDDING_DURATION_SECONDS
+from app.services.cache_service import cache_service
 
 logger = logging.getLogger(__name__)
 
@@ -41,21 +45,19 @@ def generate_deterministic_mock_embedding(text: str, dim: int = 384) -> List[flo
         vector[idx2] += sign2
         vector[idx3] += sign3
 
-    # L2 Normalization (unit vector)
     norm = math.sqrt(sum(v * v for v in vector))
     if norm > 0:
         return [round(v / norm, 6) for v in vector]
-    else:
-        vector[0] = 1.0
-        return vector
+    vector[0] = 1.0
+    return vector
 
 
 class EmbeddingService:
     """
-    Asynchronous vector embedding service.
+    Asynchronous vector embedding service with batching and Redis caching.
     Supports:
-    - 'local' / 'sentence-transformers': Local sentence-transformers/all-MiniLM-L6-v2 (384-dim, L2-normalized)
-    - 'openai': OpenAI text-embedding-3-small (1536-dim)
+    - 'local' / 'sentence-transformers': Local sentence-transformers/all-MiniLM-L6-v2 (384-dim)
+    - 'openai': OpenAI text-embedding-3-small
     - 'mock': Deterministic feature-hashed vector for testing
     """
 
@@ -69,10 +71,20 @@ class EmbeddingService:
         self.api_key = api_key
         self.model = model or settings.EMBEDDING_MODEL
         self.dim = dim or settings.EMBEDDING_DIM
-        self.provider = (provider or getattr(settings, "EMBEDDING_PROVIDER", "local")).lower()
+        self._explicit_provider = provider.lower() if provider else None
         self._client: Optional[AsyncOpenAI] = None
         self._cached_key: Optional[str] = None
         self._local_model = None
+
+    @property
+    def provider(self) -> str:
+        if self._explicit_provider:
+            return self._explicit_provider
+        return os.environ.get("EMBEDDING_PROVIDER", settings.EMBEDDING_PROVIDER).lower()
+
+    @provider.setter
+    def provider(self, value: str) -> None:
+        self._explicit_provider = value.lower() if value else None
 
     @property
     def client(self) -> Optional[AsyncOpenAI]:
@@ -83,9 +95,7 @@ class EmbeddingService:
                     self._client = AsyncOpenAI(api_key=current_key.strip())
                     self._cached_key = current_key
                 except Exception as exc:
-                    logger.warning(
-                        f"Failed to initialize OpenAI client: {exc}."
-                    )
+                    logger.warning(f"Failed to initialize OpenAI client: {exc}.")
                     self._client = None
         else:
             self._client = None
@@ -96,6 +106,7 @@ class EmbeddingService:
         if self._local_model is None:
             logger.info(f"Loading local SentenceTransformer model: {self.model}")
             from sentence_transformers import SentenceTransformer
+
             self._local_model = SentenceTransformer(self.model)
         return self._local_model
 
@@ -104,54 +115,107 @@ class EmbeddingService:
         embeddings = await self.generate_embeddings_batch([text])
         return embeddings[0]
 
-    async def generate_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
-        """
-        Generate embeddings for a batch of text strings using configured provider.
-        Never silently falls back to mock when local or OpenAI provider fails.
-        """
-        if not texts:
-            return []
+    async def _compute_uncached_batch(
+        self, active_provider: str, texts: List[str]
+    ) -> List[List[float]]:
+        batch_size = max(1, settings.EMBEDDING_BATCH_SIZE)
 
-        # 1. Local SentenceTransformer Provider (Default)
-        if self.provider in ("local", "sentence-transformers"):
+        if active_provider in ("local", "sentence-transformers"):
             try:
                 local_model = self._get_local_model()
                 safe_texts = [t if t.strip() else " " for t in texts]
-                raw_embeddings = await asyncio.to_thread(
-                    local_model.encode,
-                    safe_texts,
-                    normalize_embeddings=True,
-                    convert_to_numpy=True,
-                )
-                embeddings = [e.tolist() for e in raw_embeddings]
-                return embeddings
+                all_vectors: List[List[float]] = []
+                for start in range(0, len(safe_texts), batch_size):
+                    sub_batch = safe_texts[start : start + batch_size]
+                    raw_embeddings = await asyncio.to_thread(
+                        local_model.encode,
+                        sub_batch,
+                        normalize_embeddings=True,
+                        convert_to_numpy=True,
+                    )
+                    all_vectors.extend(e.tolist() for e in raw_embeddings)
+                return all_vectors
             except Exception as exc:
                 logger.error(f"Local sentence-transformers embedding failed: {exc}")
                 raise RuntimeError(
                     f"Local embedding generation failed with model '{self.model}': {exc}"
                 ) from exc
 
-        # 2. OpenAI Provider
-        if self.provider == "openai":
+        if active_provider == "openai":
             openai_client = self.client
             if not openai_client:
                 raise ValueError("EMBEDDING_PROVIDER is 'openai' but OPENAI_API_KEY is not set.")
             try:
                 safe_texts = [t if t.strip() else " " for t in texts]
-                response = await openai_client.embeddings.create(
-                    input=safe_texts,
-                    model=self.model,
-                )
-                return [item.embedding for item in response.data]
+                all_vectors = []
+                for start in range(0, len(safe_texts), batch_size):
+                    sub_batch = safe_texts[start : start + batch_size]
+                    response = await openai_client.embeddings.create(
+                        input=sub_batch,
+                        model=self.model,
+                    )
+                    all_vectors.extend(item.embedding for item in response.data)
+                return all_vectors
             except Exception as exc:
                 logger.error(f"OpenAI embedding API call failed: {exc}")
                 raise RuntimeError(f"OpenAI embedding generation failed: {exc}") from exc
 
-        # 3. Explicit Mock Provider
-        if self.provider == "mock":
+        if active_provider == "mock":
             return [generate_deterministic_mock_embedding(t, dim=self.dim) for t in texts]
 
-        raise ValueError(f"Unknown EMBEDDING_PROVIDER: '{self.provider}'. Supported: 'local', 'openai', 'mock'")
+        raise ValueError(
+            f"Unknown EMBEDDING_PROVIDER: '{active_provider}'. Supported: 'local', 'openai', 'mock'"
+        )
+
+    async def generate_embeddings_batch(
+        self, texts: List[str], use_cache: bool = True
+    ) -> List[List[float]]:
+        """
+        Generate embeddings for a batch of text strings using configured provider,
+        leveraging Redis embedding cache for non-mock providers.
+        """
+        if not texts:
+            return []
+
+        active_provider = self.provider
+        t0 = time.perf_counter()
+
+        # Skip Redis roundtrip for ultra-fast deterministic mock vectors
+        if active_provider == "mock":
+            vecs = await self._compute_uncached_batch(active_provider, texts)
+            EMBEDDING_DURATION_SECONDS.labels(provider=active_provider, cached="false").observe(
+                time.perf_counter() - t0
+            )
+            return vecs
+
+        cached_map = (
+            await cache_service.get_embeddings_batch(active_provider, self.model, texts)
+            if use_cache
+            else {}
+        )
+        missing_indices = [i for i in range(len(texts)) if i not in cached_map]
+
+        if not missing_indices:
+            EMBEDDING_DURATION_SECONDS.labels(provider=active_provider, cached="true").observe(
+                time.perf_counter() - t0
+            )
+            return [cached_map[i] for i in range(len(texts))]
+
+        missing_texts = [texts[i] for i in missing_indices]
+        computed = await self._compute_uncached_batch(active_provider, missing_texts)
+
+        for idx, vec in zip(missing_indices, computed):
+            cached_map[idx] = vec
+
+        if use_cache:
+            await cache_service.set_embeddings_batch(
+                active_provider, self.model, missing_texts, computed
+            )
+
+        EMBEDDING_DURATION_SECONDS.labels(provider=active_provider, cached="false").observe(
+            time.perf_counter() - t0
+        )
+        return [cached_map[i] for i in range(len(texts))]
 
 
 # Global singleton instance

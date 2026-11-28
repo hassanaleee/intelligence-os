@@ -313,6 +313,7 @@ class EvalRunner:
                     org_id=self.org_id,
                     query=effective_query,
                     top_k=10,
+                    use_cache=not self.offline,
                 )
 
                 # B. Execute Reranking
