@@ -30,7 +30,11 @@ from app.eval.metrics import (
 )
 from app.models.evaluation import EvalRun, EvalRunResult
 from app.schemas.evaluation import BenchmarkDataset, BenchmarkTestCase
-from app.services.embedding_service import embedding_service, generate_deterministic_mock_embedding
+from app.services.embedding_service import (
+    embedding_service,
+    generate_deterministic_mock_embedding,
+    resolve_offline_embedding_dim,
+)
 from app.services.retrieval_service import RetrievalService, SearchResultItem
 
 logger = logging.getLogger(__name__)
@@ -284,11 +288,14 @@ class EvalRunner:
             orig_gen = embedding_service.generate_embedding
             orig_batch = embedding_service.generate_embeddings_batch
 
+            conn = await self.db.connection()
+            offline_dim = resolve_offline_embedding_dim(conn.dialect.name)
+
             async def _offline_gen(text: str) -> List[float]:
-                return generate_deterministic_mock_embedding(text)
+                return generate_deterministic_mock_embedding(text, dim=offline_dim)
 
             async def _offline_batch(texts: List[str]) -> List[List[float]]:
-                return [generate_deterministic_mock_embedding(t) for t in texts]
+                return [generate_deterministic_mock_embedding(t, dim=offline_dim) for t in texts]
 
             embedding_service.generate_embedding = _offline_gen
             embedding_service.generate_embeddings_batch = _offline_batch

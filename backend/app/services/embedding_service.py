@@ -14,6 +14,19 @@ from app.services.cache_service import cache_service
 
 logger = logging.getLogger(__name__)
 
+# Feature-hashed vectors collide less at higher dimensions. The offline RAG benchmark
+# thresholds were calibrated with 1536-dim hashed vectors, so offline evaluation keeps
+# that size wherever the vector column has no fixed width (SQLite stores JSON lists).
+# pgvector columns are fixed at EMBEDDING_DIM, so Postgres must use that instead.
+OFFLINE_BENCHMARK_EMBEDDING_DIM = 1536
+
+
+def resolve_offline_embedding_dim(dialect_name: str) -> int:
+    """Dimension for deterministic offline-evaluation embeddings on the given SQL dialect."""
+    if dialect_name == "postgresql":
+        return settings.EMBEDDING_DIM
+    return OFFLINE_BENCHMARK_EMBEDDING_DIM
+
 
 def generate_deterministic_mock_embedding(text: str, dim: int = 384) -> List[float]:
     """

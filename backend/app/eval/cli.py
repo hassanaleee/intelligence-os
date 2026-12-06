@@ -25,7 +25,11 @@ from app.eval.regression import RegressionReport, evaluate_regression
 from app.eval.runner import EvalRunner
 from app.models.document import Document, DocumentChunk, DocumentStatus
 from app.models.organization import Organization
-from app.services.embedding_service import embedding_service, generate_deterministic_mock_embedding
+from app.services.embedding_service import (
+    embedding_service,
+    generate_deterministic_mock_embedding,
+    resolve_offline_embedding_dim,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("eval-cli")
@@ -129,6 +133,13 @@ async def ensure_benchmark_data(db: AsyncSession, org: Organization, offline: bo
         },
     ]
 
+    offline_dim = resolve_offline_embedding_dim((await db.connection()).dialect.name)
+
+    async def _embed(content: str) -> List[float]:
+        if offline:
+            return generate_deterministic_mock_embedding(content, dim=offline_dim)
+        return await embedding_service.generate_embedding(content)
+
     for doc_def in docs_to_seed:
         stmt = select(Document).where(
             Document.org_id == org.id,
@@ -139,14 +150,17 @@ async def ensure_benchmark_data(db: AsyncSession, org: Organization, offline: bo
         if existing_doc:
             chunk_stmt = select(DocumentChunk).where(DocumentChunk.document_id == existing_doc.id)
             existing_chunks = (await db.execute(chunk_stmt)).scalars().all()
-            if len(existing_chunks) != len(doc_def["chunks"]):
+            stale_dim = offline and any(
+                ec.embedding is None or len(ec.embedding) != offline_dim for ec in existing_chunks
+            )
+            if len(existing_chunks) != len(doc_def["chunks"]) or stale_dim:
                 for ec in existing_chunks:
                     await db.delete(ec)
                 await db.flush()
 
                 for idx, c_def in enumerate(doc_def["chunks"]):
                     content = c_def["content"]
-                    emb = generate_deterministic_mock_embedding(content) if offline else await embedding_service.generate_embedding(content)
+                    emb = await _embed(content)
                     chunk = DocumentChunk(
                         id=uuid.uuid4(),
                         document_id=existing_doc.id,
@@ -174,7 +188,7 @@ async def ensure_benchmark_data(db: AsyncSession, org: Organization, offline: bo
 
             for idx, c_def in enumerate(doc_def["chunks"]):
                 content = c_def["content"]
-                emb = generate_deterministic_mock_embedding(content) if offline else await embedding_service.generate_embedding(content)
+                emb = await _embed(content)
                 chunk = DocumentChunk(
                     id=uuid.uuid4(),
                     document_id=doc.id,
