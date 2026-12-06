@@ -21,11 +21,6 @@ router = APIRouter()
     response_model=SearchResponse,
     status_code=status.HTTP_200_OK,
     summary="Hybrid Vector and Keyword Search with RRF",
-    description=(
-        "Executes parallel dense vector search (pgvector 1536-dim) and full-text keyword search, "
-        "fused and deduplicated using Reciprocal Rank Fusion (RRF). "
-        "Guarantees strict multi-tenant isolation via the authenticated user's organization."
-    ),
 )
 async def search_documents(
     request: SearchRequest,
@@ -33,11 +28,11 @@ async def search_documents(
     db: AsyncSession = Depends(get_db),
 ) -> SearchResponse:
     """
-    Hybrid search across the caller's organization documents.
-    Blends keyword BM25/FTS with vector cosine similarity.
+    Hybrid search across the caller's organization documents with optional
+    metadata filtering (document_ids, section_heading, page_numbers, latest_only).
     """
     logger.info(
-        f"Executing hybrid search for tenant {current_user.org_id} (query='{request.query}', top_k={request.top_k})"
+        f"Executing hybrid search for tenant {current_user.org_id} (top_k={request.top_k})"
     )
 
     results = await retrieval_service.hybrid_search(
@@ -46,6 +41,10 @@ async def search_documents(
         query=request.query,
         top_k=request.top_k,
         vector_weight=request.vector_weight,
+        document_ids=request.document_ids,
+        section_heading=request.section_heading,
+        page_numbers=request.page_numbers,
+        latest_only=request.latest_only,
     )
 
     items = [

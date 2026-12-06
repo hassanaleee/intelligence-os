@@ -626,6 +626,11 @@ class EvaluationService:
         if not dataset:
             return False
 
+        await db.execute(
+            update(EvalRun)
+            .where(EvalRun.dataset_id == dataset_id, EvalRun.org_id == org_id)
+            .values(dataset_id=None)
+        )
         await db.delete(dataset)
         await db.commit()
         return True
@@ -1053,6 +1058,12 @@ class EvaluationService:
             )
 
         _cancelled_run_ids.add(run_id)
+        try:
+            from app.core.redis import get_redis_client
+            redis_client = await get_redis_client(allow_mock=True)
+            await redis_client.sadd("ios:v1:eval:cancelled", str(run_id))
+        except Exception:
+            pass
 
         now = datetime.now(timezone.utc)
         metrics = dict(run.summary_metrics or {})
@@ -1175,10 +1186,12 @@ class EvaluationService:
         Never marks a run as failed solely because its ID is absent from _active_run_ids,
         protecting actively executing runs in other worker processes.
         """
-        from app.core.database import get_session_factory
+        from app.core.database import get_session_factory, set_rls_bypass
         session_maker = session_factory or get_session_factory()
 
         async def _do_recovery(session: AsyncSession) -> List[EvaluationRunDetail]:
+            if org_id is None:
+                await set_rls_bypass(session, enabled=True)
             query = select(EvalRun).where(EvalRun.status.in_(["PENDING", "RUNNING"]))
             if org_id is not None:
                 query = query.where(EvalRun.org_id == org_id)
@@ -1306,7 +1319,7 @@ async def process_evaluation_run_background(
     Updates EvalRun status from PENDING -> RUNNING -> COMPLETED (or FAILED / CANCELLED).
     Tracks incremental progress_current, supports cancellation, and records diagnostics.
     """
-    from app.core.database import get_session_factory
+    from app.core.database import get_session_factory, set_tenant_context
     from sqlalchemy import update
 
     _active_run_ids.add(run_id)
@@ -1333,6 +1346,7 @@ async def process_evaluation_run_background(
 
     try:
         async with session_maker() as db:
+            await set_tenant_context(db, org_id)
             # Re-verify DB status in case cancelled while queueing
             run_check = await db.execute(select(EvalRun.status).where(EvalRun.id == run_id))
             status_val = run_check.scalar_one_or_none()

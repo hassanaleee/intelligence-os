@@ -1,12 +1,15 @@
 import logging
-from typing import Optional
 from fastapi import APIRouter, Depends, Response, status
 import redis.asyncio as aioredis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
+from app.core.database import get_pool_stats
+from app.core.metrics import DB_HEALTH_GAUGE, render_prometheus_metrics
 from app.deps import get_db, get_redis
 from app.schemas.health import HealthResponse
+from app.workers.queue import get_queue_backlog_count
 
 logger = logging.getLogger(__name__)
 
@@ -14,32 +17,39 @@ router = APIRouter()
 
 
 @router.get(
+    "/health/live",
+    summary="Liveness Probe",
+)
+async def liveness():
+    """Lightweight liveness check confirming API process responsiveness."""
+    return {"status": "alive", "version": settings.VERSION}
+
+
+@router.get(
+    "/health/ready",
+    response_model=HealthResponse,
+    summary="Readiness Probe",
+)
+@router.get(
     "/health",
     response_model=HealthResponse,
     summary="Service Healthcheck",
-    description="Asynchronously pings PostgreSQL and Redis, and verifies pgvector extension status.",
+    description="Asynchronously pings PostgreSQL and Redis, checks pgvector status, and reports queue backlog.",
 )
 async def check_health(
     response: Response,
     db: AsyncSession = Depends(get_db),
     redis_client: aioredis.Redis = Depends(get_redis),
 ) -> HealthResponse:
-    """
-    Perform deep health check:
-    1. Ping PostgreSQL via `SELECT 1;`
-    2. Check pgvector extension availability via `pg_extension`
-    3. Ping Redis via `redis.ping()`
-    """
     database_status = "disconnected"
     redis_status = "disconnected"
     pgvector_ready = False
 
-    # Check Database and pgvector extension
     try:
         await db.execute(text("SELECT 1;"))
         database_status = "connected"
+        DB_HEALTH_GAUGE.labels(component="database").set(1)
 
-        # Verify pgvector extension if on PostgreSQL, or pass if on SQLite fallback
         try:
             pgvector_check = await db.execute(
                 text("SELECT 1 FROM pg_extension WHERE extname = 'vector';")
@@ -47,20 +57,23 @@ async def check_health(
             if pgvector_check.scalar() is not None:
                 pgvector_ready = True
         except Exception:
-            # Fallback SQLite mode
             pgvector_ready = True
     except Exception as exc:
         logger.error(f"Database health check failed: {exc}")
         database_status = "disconnected"
+        DB_HEALTH_GAUGE.labels(component="database").set(0)
 
-    # Check Redis
     try:
         pong = await redis_client.ping()
         if pong:
             redis_status = "connected"
+            DB_HEALTH_GAUGE.labels(component="redis").set(1)
     except Exception as exc:
         logger.error(f"Redis health check failed: {exc}")
         redis_status = "disconnected"
+        DB_HEALTH_GAUGE.labels(component="redis").set(0)
+
+    backlog = await get_queue_backlog_count()
 
     is_healthy = (
         database_status == "connected"
@@ -76,4 +89,17 @@ async def check_health(
         database=database_status,
         redis=redis_status,
         pgvector_ready=pgvector_ready,
+        queue_backlog=backlog,
+        db_pool=get_pool_stats(),
+        version=settings.VERSION,
     )
+
+
+@router.get(
+    "/metrics",
+    summary="Prometheus Metrics Scrape Endpoint",
+    include_in_schema=False,
+)
+async def prometheus_metrics():
+    payload, media_type = render_prometheus_metrics()
+    return Response(content=payload, media_type=media_type)

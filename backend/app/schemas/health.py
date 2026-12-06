@@ -1,3 +1,4 @@
+from typing import Any, Dict, Optional
 from pydantic import BaseModel, Field
 
 
@@ -24,3 +25,6 @@ class HealthResponse(BaseModel):
         description="Indicates if the PostgreSQL vector extension is active",
         examples=[True],
     )
+    queue_backlog: int = Field(default=0, description="Queued ARQ background jobs")
+    db_pool: Optional[Dict[str, Any]] = Field(default=None, description="DB connection pool metrics")
+    version: Optional[str] = Field(default=None, description="Application version")

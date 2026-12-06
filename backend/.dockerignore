@@ -1,0 +1,13 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite*
+uploads/
+.env
+.env.*
+!.env.example
+.pytest_cache/
+.coverage
+htmlcov/

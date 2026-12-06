@@ -15,6 +15,11 @@ class UserCreate(UserBase):
     password: str
 
 
+class UserUpdate(BaseModel):
+    role: Optional[UserRole] = None
+    is_active: Optional[bool] = None
+
+
 class UserResponse(UserBase):
     id: uuid.UUID
     org_id: uuid.UUID

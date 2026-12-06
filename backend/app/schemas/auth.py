@@ -1,4 +1,5 @@
 from typing import Optional
+import uuid
 from pydantic import BaseModel, EmailStr
 from app.schemas.org import OrgResponse
 from app.schemas.user import UserResponse
@@ -25,6 +26,10 @@ class OrgRegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+
+
+class SwitchOrgRequest(BaseModel):
+    org_id: uuid.UUID
 
 
 class AuthResponse(BaseModel):
