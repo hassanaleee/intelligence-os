@@ -1,3 +1,4 @@
+from collections import Counter
 from dataclasses import dataclass
 import logging
 import math
@@ -76,18 +77,45 @@ def compute_cosine_distance(vec1: List[float], vec2: List[float]) -> float:
     return 1.0 - similarity
 
 
+STOPWORDS = {
+    "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
+    "the", "and", "or", "but", "for", "with", "this", "that", "these", "those",
+    "is", "are", "was", "were", "been", "being", "have", "has", "had", "does",
+    "did", "doing", "would", "should", "could", "from", "into", "during",
+    "before", "after", "above", "below", "to", "of", "in", "on", "at", "by",
+    "an", "a", "it", "its", "they", "them", "their", "tell", "me", "about",
+    "without",
+}
+
+
 def compute_keyword_score(content: str, query: str) -> float:
-    """Compute term frequency keyword score for dialect-agnostic search."""
-    cleaned_content = content.lower()
-    query_terms = [t for t in re.findall(r"\w+", query.lower()) if len(t) > 1]
+    """Compute term frequency keyword score with stopword filtering and 4-char prefix fallback."""
+    if not content or not query:
+        return 0.0
+
+    query_terms = [
+        t for t in re.findall(r"\w+", query.lower())
+        if len(t) > 1 and t not in STOPWORDS
+    ]
     if not query_terms:
         return 0.0
 
+    doc_tokens = [
+        w for w in re.findall(r"\w+", content.lower())
+        if len(w) > 1 and w not in STOPWORDS
+    ]
+    if not doc_tokens:
+        return 0.0
+
+    doc_counts = Counter(doc_tokens)
+    long_doc_prefixes = {w[:4] for w in doc_counts if len(w) >= 5}
+
     score = 0.0
     for term in query_terms:
-        matches = len(re.findall(r"\b" + re.escape(term) + r"\b", cleaned_content))
-        score += matches * 2.0
-        if matches == 0 and term in cleaned_content:
+        matches = doc_counts.get(term, 0)
+        if matches > 0:
+            score += matches * 2.0
+        elif len(term) >= 5 and term[:4] in long_doc_prefixes:
             score += 0.5
 
     return score

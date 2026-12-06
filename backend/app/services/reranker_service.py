@@ -7,19 +7,9 @@ from typing import List, Optional
 import httpx
 
 from app.core.config import settings
-from app.services.retrieval_service import SearchResultItem
+from app.services.retrieval_service import STOPWORDS, SearchResultItem
 
 logger = logging.getLogger(__name__)
-
-
-STOPWORDS = {
-    "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
-    "the", "and", "or", "but", "for", "with", "this", "that", "these", "those",
-    "is", "are", "was", "were", "been", "being", "have", "has", "had", "does",
-    "did", "doing", "would", "should", "could", "from", "into", "during",
-    "before", "after", "above", "below", "to", "of", "in", "on", "at", "by",
-    "an", "a", "it", "its", "they", "them", "their", "tell", "me", "about",
-}
 
 
 def compute_deterministic_cross_score(
